@@ -62,13 +62,21 @@ ansible-homelab/
 ├── templates/
 │   ├── hosts.j2                      # Builds /etc/hosts from the inventory
 │   ├── jail.local.j2                 # fail2ban sshd jail
+│   ├── k3s_agent_config.yaml.j2      # k3s agent config
+│   ├── k3s_audit_policy.yaml.j2      # k3s API audit policy
+│   ├── k3s_pod_security.yaml.j2      # Cluster-wide Pod Security defaults
 │   ├── k3s_server_config.yaml.j2     # k3s server config: etcd, Secrets encryption
-│   └── sshd_hardening.conf.j2        # Key-only SSH, no root login
+│   ├── modprobe_hardening.conf.j2    # Blocks unused protocols and USB storage
+│   ├── pihole_seed.toml.j2           # Starting config for the Pi-hole box
+│   ├── sshd_hardening.conf.j2        # Key-only SSH, no root login
+│   └── sysctl_hardening.conf.j2      # Kernel hardening
 ├── .ansible-lint                     # Lint settings, shared by CI and local runs
 └── .github/workflows/lint.yml        # Syntax check + ansible-lint on every push
 ```
 
-Every setting lives in one file, `inventory.ini`: node IPs, SSH user, LAN subnet, k3s version and fail2ban thresholds. It's git-ignored, so your real IPs and username never end up in the repo. The logic in `site.yml` doesn't need touching for a standard 3-node setup.
+Every setting lives in one file, `inventory.ini`: node IPs, SSH user, LAN subnet, k3s version and fail2ban thresholds. It's git-ignored, so your real IPs and username never end up in the repo.
+
+The nodes are in a `k3s_cluster` group, under a parent group called `homelab`. The parent group is there for machines outside the cluster: the inventory also has a `dns` group for a separate Pi-hole box. Leave it empty if you don't have one, and everything in this post works the same. The logic in `site.yml` doesn't need touching for a standard 3-node setup.
 
 ## Setup
 
@@ -107,7 +115,7 @@ The node names in the inventory (`node1`, `node2`, `node3`) matter: the playbook
 **4. Test connectivity before running anything:**
 
 ```bash
-ansible k3s_cluster -m ping
+ansible homelab -m ping
 ```
 
 All 3 nodes should return `SUCCESS`. If any fail, fix SSH/inventory first — don't move on until this passes clean.
@@ -116,7 +124,7 @@ This has to pass using your SSH **key**, not a password. The playbook turns off 
 
 ## What the playbook does
 
-`site.yml` runs six plays in order. A seventh, a security audit, only runs when you ask for it; it's covered in [Vulnerability Scanning a k8s Homelab](/blog/k8s-vulnerability-scanning).
+`site.yml` runs six plays for the cluster, in order. A security audit only runs when you ask for it; it's covered in [Vulnerability Scanning a k8s Homelab](/blog/k8s-vulnerability-scanning). Two more plays set up Pi-hole, and only run on hosts in the `dns` group.
 
 **Preflight checks.** Before touching anything, the playbook stops if `inventory.ini` still has placeholders, or if the machine running Ansible is outside the SSH allow range. The firewall would otherwise lock you out halfway through the run.
 
@@ -137,7 +145,7 @@ Both are set before the first install on purpose: turning either on later means 
 
 ## The firewall
 
-ufw denies all incoming traffic except:
+On the cluster nodes, ufw denies all incoming traffic except:
 
 | Port | From | Used for |
 | --- | --- | --- |
