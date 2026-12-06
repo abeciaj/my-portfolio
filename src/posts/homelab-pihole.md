@@ -1,33 +1,33 @@
 ---
 title: Pi-hole on Its Own Box, Hardened with Ansible
-date: 2026-11-29
-summary: Network-wide ad blocking on a dedicated mini PC, outside the k3s cluster, installed unattended and hardened by the same Ansible playbook that runs the cluster.
+date: 2026-12-05
+summary: Network-wide ad blocking on a dedicated mini PC outside the k3s cluster, installed unattended and hardened by the same Ansible playbook that runs the cluster, plus the DNS surprises that came with it.
 tags: [homelab, ansible, pi-hole, dns, security]
-draft: true
+draft: false
 ---
 
-[Pi-hole](https://pi-hole.net) blocks ads and trackers for every device on the network by acting as its DNS server. This post adds it to the homelab from the [Back to On-Prem](/blog/back-to-on-prem-part-1) series, but not on the k3s cluster. It gets its own machine, set up by the same Ansible playbook from [Part 2](/blog/back-to-on-prem-part-2), with the same hardening as the cluster nodes.
+[Pi-hole](https://pi-hole.net) blocks ads and trackers for every device on the network by being its DNS server. This post adds it to the homelab from the [Back to On-Prem](/blog/back-to-on-prem-part-1) series, but not on the k3s cluster. It gets its own machine, set up by the same Ansible playbook as the cluster in [Part 2](/blog/back-to-on-prem-part-2), with the same hardening.
 
 Everything is in [abeciaj/ansible-homelab](https://github.com/abeciaj/ansible-homelab).
 
 ## Why its own box
 
-Once your router hands out Pi-hole as the DNS server, every device on the network depends on it. If Pi-hole is down, nothing can resolve names, and to everyone at home the internet looks broken.
+Once the router hands out Pi-hole as the DNS server, every device in the house depends on it. When Pi-hole is down, nothing resolves, and to everyone at home the internet looks broken.
 
-Running it on the cluster would tie DNS to Kubernetes: a k3s upgrade, a drained node or a broken network policy would take name resolution down for the whole house. A separate machine keeps the two apart, so the cluster can be rebuilt without anyone noticing.
+On the cluster, DNS would depend on Kubernetes: a k3s upgrade, a drained node or a bad network policy would take name resolution down for the whole house. A separate machine keeps the two apart.
 
-The box is an **HP EliteDesk 800 G2 Mini** (i5-6500T, 8GB RAM, 256GB SSD) running Debian 13. That's far more than Pi-hole needs, which leaves room for other infrastructure services later. No Docker, no Kubernetes: Pi-hole runs directly on the OS.
+The box is an **HP EliteDesk 800 G2 Mini** (i5-6500T, 8GB RAM, 256GB SSD) running Debian 13, called `inf1`. It's far more than Pi-hole needs, which leaves room for other infrastructure later. No Docker and no Kubernetes: Pi-hole runs straight on the OS.
 
-## Why Ansible, for one machine
+## Why Ansible for one machine
 
-Pi-hole's installer is a single interactive command, so doing it by hand is tempting. Two things make the playbook worth it anyway:
+Pi-hole's installer is one interactive command, so doing it by hand is tempting. Two things made the playbook worth it:
 
-- **Rebuilding DNS has to be fast.** When the network's DNS server dies, you want it back in minutes, not after reconstructing what you did months ago. With the playbook, a dead SSD means reinstalling Debian and running one command.
-- **The hardening already exists.** Key-only SSH, fail2ban, a default-deny firewall, automatic security updates and kernel hardening are all in the playbook from Part 2. None of it is specific to Kubernetes.
+- **DNS has to come back fast.** If the box dies, reinstalling Debian and running one command beats reconstructing what I did months ago.
+- **The hardening already existed.** Key-only SSH, fail2ban, a default-deny firewall, automatic security updates and kernel hardening were all in the playbook from Part 2. None of it is specific to Kubernetes.
 
 ## One inventory for both
 
-Until now, every play in the playbook targeted the `k3s_cluster` group. The inventory now has a `dns` group for the new box, and a parent group, `homelab`, over both:
+Every play used to target the `k3s_cluster` group. The inventory now has a `dns` group for the new box, and a parent group, `homelab`, over both:
 
 ```ini
 [k3s_cluster:children]
@@ -35,27 +35,14 @@ k3s_server
 k3s_agents
 
 [dns]
-pihole ansible_host=192.168.1.53
+inf1 ansible_host=192.168.0.150
 
 [homelab:children]
 k3s_cluster
 dns
 ```
 
-Settings that apply everywhere moved to `[homelab:vars]`: the SSH user, `lan_subnet` and the fail2ban thresholds. k3s settings stay in `[k3s_cluster:vars]`, and the DNS box gets its own:
-
-```ini
-[dns:vars]
-# Who may open the Pi-hole admin UI (HTTPS, 443): your workstation, as a /32.
-pihole_admin_cidr=192.168.1.10/32
-
-# Where Pi-hole forwards queries it doesn't block, comma-separated.
-pihole_upstreams=9.9.9.9,149.112.112.112
-```
-
-The default upstreams are [Quad9](https://quad9.net), which also blocks known malware domains.
-
-The preflight, base, security and audit plays now target `homelab`. Inside them, the parts that only make sense on a Kubernetes node check the host's group first:
+Shared settings (the SSH user, the LAN subnet, fail2ban) moved to `[homelab:vars]`, k3s settings stay in `[k3s_cluster:vars]`, and the Pi-hole settings live in `[dns:vars]`. The preflight, base, security and audit plays target `homelab`. Inside them, the parts that only make sense on a Kubernetes node check the host's group first:
 
 | | k3s nodes | DNS box |
 | --- | --- | --- |
@@ -64,31 +51,23 @@ The preflight, base, security and audit plays now target `homelab`. Inside them,
 | Key-only SSH, fail2ban, auto-updates | Yes | Yes |
 | Kernel and module hardening | Yes | Yes |
 | The six kernel values the kubelet requires | Yes | No |
-| Swap disabled | Yes (Kubernetes requirement) | No |
+| Swap disabled | Yes | No |
 | k3s firewall rules | Yes | No |
 | DNS and admin UI firewall rules | No | Yes |
 
-`/etc/hosts` is now built from the whole `homelab` group, so the nodes and the DNS box can reach each other by name.
+The playbook sets each host's hostname from its inventory name, so I named the box `inf1` in the inventory rather than `pihole`: it's meant to run more infrastructure than just DNS.
 
 ## The firewall
 
-ufw on the DNS box denies everything except:
+ufw on the DNS box denies everything except SSH from the LAN, DNS (53/tcp and 53/udp) from the LAN, and the admin UI (443/tcp) from my laptop only. Port 53 never faces the internet: open DNS servers get found and used to amplify attacks on other people. Pi-hole is also set to only answer local clients, so even a firewall mistake wouldn't turn it into an open resolver.
 
-| Port | From | Used for |
-| --- | --- | --- |
-| 22/tcp | `lan_subnet` or `ssh_allowed_cidr` | SSH |
-| 53/tcp, 53/udp | `lan_subnet` | DNS |
-| 443/tcp | `pihole_admin_cidr` | Pi-hole admin UI |
-
-Port 53 is never opened to the internet. An open DNS server gets found and used to amplify attacks on other people. Pi-hole itself is also set to answer only local clients (`listeningMode = LOCAL`), so even a misconfigured firewall wouldn't make it an open resolver.
-
-The admin UI is HTTPS only, and only from your workstation. Port 80 is closed, so the admin password never crosses the network unencrypted. The certificate is self-signed, so your browser warns you the first time.
+The admin UI is HTTPS only. Port 80 is closed, so the admin password never crosses the network in plain text.
 
 ## Installing Pi-hole unattended
 
-Pi-hole's installer has an `--unattended` flag, but reading the installer script shows a catch: the flag only skips the setup dialogs when Pi-hole is **already configured**, that is, when `/etc/pihole/pihole.toml` exists. On a fresh machine the installer shows its dialogs anyway, and under Ansible, with no terminal to answer them, the run would hang.
+Pi-hole's installer has an `--unattended` flag, but reading the installer script turned up a catch: it only skips the setup dialogs when Pi-hole is **already configured**, that is, when `/etc/pihole/pihole.toml` exists. On a fresh machine it shows the dialogs anyway, and under Ansible, with no terminal to answer them, the run would hang.
 
-So the playbook writes a minimal `pihole.toml` before running the installer. It only sets what's needed to start:
+So the playbook writes a minimal `pihole.toml` first:
 
 ```toml
 [dns]
@@ -99,48 +78,81 @@ listeningMode = "LOCAL"
 port = "443s,[::]:443os"
 ```
 
-`pihole-FTL` fills in every other default and owns the file from then on. The playbook never overwrites it.
+Pi-hole fills in every other default and owns the file from then on.
 
-That workaround has a side effect. The installer only generates its random admin password on a fresh install, and a pre-seeded install doesn't count as fresh. Left alone, the admin UI would have **no password at all**. The playbook sets one itself: 24 random characters, saved only to `~/homelab-pihole-password.txt` on your workstation (readable only by you), with every task that touches it running under `no_log`.
+That workaround has a side effect. The installer only sets its random admin password on a fresh install, and a pre-seeded install doesn't count as fresh. Left alone, the admin UI would have **no password at all**. The playbook sets a random one itself and saves it only on my laptop, with every task that touches it running under `no_log`.
 
-Before installing, the playbook also checks that nothing else is listening on port 53, and stops with an error if something is.
+The upstream servers are [Quad9](https://quad9.net), which also blocks known malware domains. That turned out to matter, as described below.
 
-## Keeping settings in sync
+## Blocklists
 
-The playbook manages three settings: the upstream DNS servers, the listening mode and the web server ports. It writes the values it wants to a small file on the box. When that file changes, because you changed `inventory.ini`, it applies them with `pihole-FTL --config`.
+The installer starts with the [StevenBlack hosts list](https://github.com/StevenBlack/hosts): around 80,000 ad, tracking and malware domains, one per line in hosts-file format (`0.0.0.0 ad.example.com`). The playbook takes the list URLs from `pihole_blocklists` in the inventory, so they come back on a rebuild.
 
-Everything else, like blocklists and local DNS records, is yours to manage in the web UI. If you change one of the three managed settings in the UI, that change lasts until the next time you change it in the inventory. Set those three in `inventory.ini`.
+That needed some digging too. Pi-hole only reads its `adlists.list` file when its database doesn't exist yet. After the first install, lists live in the `adlist` table of `gravity.db`. The playbook inserts any missing URL there with `INSERT OR IGNORE`, running as the `pihole` user like Pi-hole's own jobs, and only rebuilds the blocklist when something was added.
+
+Pi-hole re-downloads every list each Sunday at a random time between 03:00 and 05:00, from a cron job its installer sets up. Nothing in the playbook is needed for that.
+
+## Settings that stay in the inventory
+
+The playbook manages a handful of settings: upstream servers, listening mode, web ports, the admin UI's domain and certificate, and the local DNS records. It writes the values it wants to a small file on the box and, when that file changes, applies them with `pihole-FTL --config`. Everything else, like extra blocklists added in the web UI, is left alone.
+
+The local DNS records are how my phone and laptop find the homelab's apps by name:
+
+```ini
+pihole_local_dns=192.168.0.151 grafana.home.jayabecia.com, 192.168.0.151 ha.home.jayabecia.com
+```
+
+The admin UI is served as `https://pihole.home.jayabecia.com/admin` with a trusted certificate, covered in [Trusted HTTPS for a Private Homelab](/blog/homelab-letsencrypt-cloudflare).
 
 ## Running it
 
-Install Debian 13 on the box the same way as the cluster nodes in [Part 1](/blog/back-to-on-prem-part-1): tick **SSH server** and **standard system utilities**, and leave the root password blank. Give it a DHCP reservation, copy your SSH key to it, and add it under `[dns]` in `inventory.ini`. Then run the playbook against the new box only:
+Install Debian 13 the same way as the cluster nodes in [Part 1](/blog/back-to-on-prem-part-1), give the box a DHCP reservation, copy your SSH key to it, add it under `[dns]`, then run the playbook against it alone:
 
 ```bash
-ansible-playbook site.yml -K --limit pihole
+ansible-playbook site.yml -K --limit inf1
 ```
 
-That runs the preflight checks, base setup, hardening and the Pi-hole install on the DNS box, and leaves the cluster alone. Open `https://<dns-box-ip>/admin` and log in with the password from `~/homelab-pihole-password.txt`. You can change it any time with `sudo pihole setpassword` on the box.
+That runs the preflight checks, base setup, hardening and the Pi-hole install on the DNS box, and leaves the cluster untouched.
 
-When it's working, point your router's DHCP DNS setting at the box, so every device starts using Pi-hole.
+## What surprised me
 
-## Updating Pi-hole
+**My laptop wasn't using it.** The first test returned "name not found" for the admin UI's name. My Mac's Wi-Fi had DNS set by hand to `1.1.1.1`, so it never asked Pi-hole. Manual DNS settings override whatever the router hands out, so it's worth checking every device.
 
-Pi-hole isn't a Debian package, so unattended upgrades never update it. Updates are on demand. Read the [release notes](https://github.com/pi-hole/pi-hole/releases) first, then:
+**The router added itself as a second DNS server.** In the router's DHCP settings I set Pi-hole as the primary DNS server and left the secondary empty, so devices couldn't bypass it. The router quietly filled the gap with its own address, which forwards to the ISP:
+
+```
+domain_name_server: {192.168.0.150, 192.168.0.1}
+```
+
+iPhones ask both and take whichever answers first, so my phone sometimes got the router's "not found" for local names, and some ads got through. Putting Pi-hole in both fields fixed it.
+
+**A site was blocked, and allowlisting didn't help.** My web host's control panel stopped loading. Pi-hole showed it as blocked, but it wasn't on any of my blocklists: Quad9 was refusing it. Shared hosting servers sometimes land on threat feeds because of one bad site on them. Adding the name to Pi-hole's allowlist does nothing here, because Pi-hole still forwards the question to Quad9, and Quad9 still says no. The fix is to send just that domain to Quad9's unfiltered servers through a `server=` line in Pi-hole's DNS server config:
+
+```
+server=/example-host.net/9.9.9.10
+```
+
+The playbook builds those lines from `pihole_unfiltered_domains` in the inventory, and only accepts plain domain names, because a malformed line would stop DNS for the whole network. Everything else keeps Quad9's malware filter.
+
+**YouTube ads still play.** DNS blocking works by domain name, and YouTube serves its ads from the same domains as the videos. Blocking them would block YouTube. Pi-hole handles ads in apps and on websites that come from separate ad domains; for YouTube, a browser extension like uBlock Origin does the rest.
+
+## Testing it
+
+From any device using Pi-hole:
 
 ```bash
-ansible-playbook site.yml -K --tags pihole_update
+dscacheutil -q host -a name doubleclick.net    # macOS: ip_address: 0.0.0.0
 ```
 
-The update is in its own play on purpose. As a task inside the install play, it would have inherited the play's `pihole` tag, and `--tags pihole` would have updated Pi-hole on every run.
+A blocked domain comes back as `0.0.0.0`, and normal sites resolve as usual. The **Query Log** in the admin UI shows every lookup per device, which also tells you which devices are still bypassing Pi-hole.
 
 ## Good to know
 
 - **A reboot is a DNS outage.** With one Pi-hole, rebooting the box takes DNS down for everyone. `--tags base` reboots it if an update needs one, so add `--limit k3s_cluster` when you only mean the cluster.
-- **Don't point the box at itself.** Leave its own `/etc/resolv.conf` pointing at the router, so it can still resolve names while Pi-hole is down or restarting.
-- **Reserve your workstation's IP.** The admin UI rule is tied to one address. If your laptop's DHCP lease changes, the UI stops loading until you update `pihole_admin_cidr`.
-- **Think about fallback DNS.** If the router hands out a public resolver as a second DNS server, the internet keeps working when Pi-hole is down, but some devices will use it anyway and skip the blocking.
-- **The audit covers it too.** `--tags audit` from [Vulnerability Scanning a k8s Homelab](/blog/k8s-vulnerability-scanning) now runs Lynis and debsecan on the DNS box as well.
+- **Don't point the box at itself.** Its own DNS stays pointed at the router, so it can still resolve names while Pi-hole restarts.
+- **Pi-hole updates are manual.** It isn't a Debian package, so unattended upgrades don't cover it. `--tags pihole_update` runs `pihole -up`, in its own play so that `--tags pihole` never updates by accident.
+- **Phones may bypass it.** iCloud Private Relay, Android's Private DNS and browsers' "secure DNS" settings all send queries elsewhere.
 
 ## What's next
 
-Pi-hole is running on its own hardened box, from the same playbook and inventory as the cluster. Next for this box: DNSSEC validation, and possibly [Unbound](https://nlnetlabs.nl/projects/unbound/) as a local recursive resolver, so DNS queries no longer go through a third party at all.
+Pi-hole only helps at home. Away from home my phone uses the mobile network's DNS, and the homelab's apps are out of reach entirely. The next post covers getting both back through [Tailscale](/blog/homelab-tailscale-cgnat), and why the usual dynamic DNS approach was never an option on my connection.
